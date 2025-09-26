@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>迷宫动画整合版</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #222;
+            font-family: Arial, sans-serif;
+            color: white;
+        }
+        canvas {
+            border: 2px solid #555;
+        }
+        .info {
+            margin-top: 20px;
+            text-align: center;
+        }
+        button {
+            margin: 5px;
+            padding: 8px 16px;
+            background-color: #6a5acd;
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            max-width: 600px;
+        }
+        .status {
+            margin-top: 10px;
+            color: #aaa;
+        }
+    </style>
+</head>
+<body>
+    <div>
+        <canvas id="mazeCanvas" width="600" height="600"></canvas>
+        <div class="info">
+            <p id="timer">时间: 0秒</p>
+            <p id="steps">步数: 0</p>
+            <div class="controls">
+                <button id="solveBtn">解题/答案</button>
+                <button id="generateBtn">生成/重置</button>
+            </div>
+            <p id="status" class="status">准备就绪</p>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('mazeCanvas');
+        const ctx = canvas.getContext('2d');
+        const timerDisplay = document.getElementById('timer');
+        const stepsDisplay = document.getElementById('steps');
+        const solveBtn = document.getElementById('solveBtn');
+        const generateBtn = document.getElementById('generateBtn');
+        const statusDisplay = document.getElementById('status');
+
+        // 迷宫配置
+        const rows = 30;
+        const cols = 30;
+        const cellSize = 20;
+        const animDuration = 50; // 基础动画时长(ms)
+
+        // 游戏状态
+        let maze = [];
+        let player = { x: 1, y: 1 };
+        let exit = { x: cols-2, y: rows-2 };
+        let steps = 0;
+        let startTime = 0;
+        let timerInterval = null;
+        let showAnswer = false;
+        let answerPath = [];
+        let isAnimating = false;
+        let animStartPos = { x: 1, y: 1 };
+        let animEndPos = { x: 1, y: 1 };
+        let historyPath = [];
+        let lastFrameTime = 0;
+        let isWatchingGenerate = false;
+        let isWatchingSolve = false;
+        let generateSteps = [];
+        let solveSteps = [];
+
+        /* 迷宫生成动画 */
+        function* mazeGenerator() {
+            maze = Array(rows).fill().map(() => Array(cols).fill(1));
+            const stack = [];
+            
+            function* carve(x, y) {
+                maze[y][x] = 0;
+                yield { type: "carve", x, y }; // 挖开当前单元格
+                
+                const directions = [
+                    { dx: 1, dy: 0 }, { dx: -1, dy: 0 },
+                    { dx: 0, dy: 1 }, { dx: 0, dy: -1 }
+                ].sort(() => Math.random() - 0.5);
+
+                for (const dir of directions) {
+                    const nx = x + dir.dx * 2;
+                    const ny = y + dir.dy * 2;
+                    if (nx > 0 && nx < cols - 1 && ny > 0 && ny < rows - 1 && maze[ny][nx] === 1) {
+                        maze[y + dir.dy][x + dir.dx] = 0;
+                        yield { type: "carve", x: x + dir.dx, y: y + dir.dy }; // 挖开中间的墙
+                        yield* carve(nx, ny);
+                    }
+                }
+            }
+
+            yield* carve(1, 1);
+            maze[exit.y][exit.x] = 0;
+            yield { type: "setExit", x: exit.x, y: exit.y };
+            forceOpenExit();
+            yield { type: "complete" };
+        }
+
+        /* 寻路动画 */
+        function* pathFinder() {
+            const visited = Array(rows).fill().map(() => Array(cols).fill(false));
+            const queue = [{ x: player.x, y: player.y, path: [] }];
+            visited[player.y][player.x] = true;
+
+            const directions = [
+                { dx: 1, dy: 0 }, { dx: -1, dy: 0 },
+                { dx: 0, dy: 1 }, { dx: 0, dy: -1 }
+            ];
+
+            while (queue.length > 0) {
+                const current = queue.shift();
+                yield { type: "visit", x: current.x, y: current.y }; // 显示访问的单元格
+
+                if (current.x === exit.x && current.y === exit.y) {
+                    answerPath = current.path;
+                    yield { type: "found", path: answerPath };
+                    return;
+                }
+
+                for (const dir of directions) {
+                    const nx = current.x + dir.dx;
+                    const ny = current.y + dir.dy;
+                    if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && 
+                        maze[ny][nx] === 0 && !visited[ny][nx]) {
+                        visited[ny][nx] = true;
+                        queue.push({
+                            x: nx,
+                            y: ny,
+                            path: [...current.path, { x: nx, y: ny }]
+                        });
+                    }
+                }
+            }
+            yield { type: "notFound" };
+        }
+
+        /* 确保终点连通 */
+        function forceOpenExit() {
+            const directions = [
+                { dx: 1, dy: 0 }, { dx: -1, dy: 0 },
+                { dx: 0, dy: 1 }, { dx: 0, dy: -1 }
+            ];
+            
+            let blocked = true;
+            for (const dir of directions) {
+                const nx = exit.x + dir.dx;
+                const ny = exit.y + dir.dy;
+                if (maze[ny] && maze[ny][nx] === 0) {
+                    blocked = false;
+                    break;
+                }
+            }
+
+            if (blocked) {
+                for (const dir of directions) {
+                    const nx = exit.x + dir.dx;
+                    const ny = exit.y + dir.dy;
+                    if (nx > 0 && nx < cols-1 && ny > 0 && ny < rows-1) {
+                        maze[ny][nx] = 0;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 绘制迷宫（支持所有动画状态）
+        function drawMaze(timestamp) {
+            if (!lastFrameTime) lastFrameTime = timestamp;
+            const deltaTime = timestamp - lastFrameTime;
+            lastFrameTime = timestamp;
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#111';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 绘制墙壁和通道
+            for (let y = 0; y < rows; y++) {
+                for (let x = 0; x < cols; x++) {
+                    if (maze[y][x] === 1) {
+                        ctx.fillStyle = '#444';
+                        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+                    } else if (isWatchingSolve && solveSteps.some(s => s.x === x && s.y === y)) {
+                        ctx.fillStyle = 'rgba(100, 200, 255, 0.3)'; // 寻路过程标记
+                        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+                    }
+                }
+            }
+
+            // 绘制历史路径
+            ctx.strokeStyle = 'rgba(100, 255, 100, 0.3)';
+            ctx.lineWidth = cellSize / 3;
+            ctx.beginPath();
+            for (let i = 1; i < historyPath.length; i++) {
+                const prev = historyPath[i-1];
+                const curr = historyPath[i];
+                ctx.moveTo(prev.x * cellSize + cellSize/2, prev.y * cellSize + cellSize/2);
+                ctx.lineTo(curr.x * cellSize + cellSize/2, curr.y * cellSize + cellSize/2);
+            }
+            ctx.stroke();
+
+            // 绘制答案路径
+            if ((showAnswer || isWatchingSolve) && answerPath.length > 0) {
+                ctx.setLineDash([5, 5]);
+                ctx.strokeStyle = isWatchingSolve ? 'rgba(255, 100, 100, 0.7)' : 'rgba(255, 50, 50, 0.7)';
+                ctx.lineWidth = cellSize / 4;
+                ctx.beginPath();
+                ctx.moveTo(player.x * cellSize + cellSize/2, player.y * cellSize + cellSize/2);
+                for (const point of answerPath) {
+                    ctx.lineTo(point.x * cellSize + cellSize/2, point.y * cellSize + cellSize/2);
+                }
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+
+            // 计算动画进度
+            let animProgress = isAnimating ? 
+                Math.min(1, (timestamp - moveStartTime) / animDuration) : 1;
+            
+            // 动画插值
+            const animX = animStartPos.x * (1 - animProgress) + animEndPos.x * animProgress;
+            const animY = animStartPos.y * (1 - animProgress) + animEndPos.y * animProgress;
+
+            // 绘制玩家（动画版）
+            ctx.fillStyle = '#4CAF50';
+            ctx.fillRect(animX * cellSize, animY * cellSize, cellSize, cellSize);
+
+            // 绘制终点
+            ctx.fillStyle = '#FF5252';
+            ctx.fillRect(exit.x * cellSize, exit.y * cellSize, cellSize, cellSize);
+
+            // 继续动画循环
+            requestAnimationFrame(drawMaze);
+        }
+
+        // 移动玩家（带动画）
+        function movePlayer(dx, dy) {
+            if (isAnimating || isWatchingGenerate || isWatchingSolve) return;
+
+            const newX = player.x + dx;
+            const newY = player.y + dy;
+            if (newX >= 0 && newX < cols && newY >= 0 && newY < rows && maze[newY][newX] === 0) {
+                animStartPos = { x: player.x, y: player.y };
+                animEndPos = { x: newX, y: newY };
+                player.x = newX;
+                player.y = newY;
+                steps++;
+                stepsDisplay.textContent = `步数: ${steps}`;
+                historyPath.push({ x: newX, y: newY });
+
+                // 启动动画
+                isAnimating = true;
+                moveStartTime = performance.now();
+                lastFrameTime = 0;
+
+                // 动画结束后检查胜利
+                setTimeout(() => {
+                    isAnimating = false;
+                    calculateAnswerPath();
+                    checkWin();
+                }, animDuration);
+            }
+        }
+
+        // 计算最短路径（非动画版）
+        function calculateAnswerPath() {
+            const visited = Array(rows).fill().map(() => Array(cols).fill(false));
+            const queue = [{ x: player.x, y: player.y, path: [] }];
+            visited[player.y][player.x] = true;
+
+            const directions = [
+                { dx: 1, dy: 0 }, { dx: -1, dy: 0 },
+                { dx: 0, dy: 1 }, { dx: 0, dy: -1 }
+            ];
+
+            while (queue.length > 0) {
+                const current = queue.shift();
+                if (current.x === exit.x && current.y === exit.y) {
+                    answerPath = current.path;
+                    return;
+                }
+
+                for (const dir of directions) {
+                    const nx = current.x + dir.dx;
+                    const ny = current.y + dir.dy;
+                    if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && 
+                        maze[ny][nx] === 0 && !visited[ny][nx]) {
+                        visited[ny][nx] = true;
+                        queue.push({
+                            x: nx,
+                            y: ny,
+                            path: [...current.path, { x: nx, y: ny }]
+                        });
+                    }
+                }
+            }
+            answerPath = [];
+        }
+
+        // 解题/答案按钮功能
+        function toggleSolve() {
+            if (isWatchingGenerate) return;
+            
+            if (isWatchingSolve) {
+                // 如果正在观看解题，则切换为静态显示答案
+                isWatchingSolve = false;
+                showAnswer = !showAnswer;
+                solveBtn.textContent = showAnswer ? "隐藏答案" : "解题/答案";
+                statusDisplay.textContent = showAnswer ? "显示答案中" : "准备就绪";
+            } else {
+                // 如果未在观看解题，则启动解题动画
+                startSolveAnimation();
+            }
+        }
+
+        // 生成/重置按钮功能
+        function toggleGenerate() {
+            if (isWatchingSolve) return;
+            
+            if (isWatchingGenerate) {
+                // 如果正在观看生成，则立即完成生成
+                isWatchingGenerate = false;
+                generateMaze();
+                solveBtn.disabled = false;
+                statusDisplay.textContent = "迷宫生成完成";
+                calculateAnswerPath();
+            } else {
+                // 如果未在观看生成，则启动生成动画
+                startGenerateAnimation();
+            }
+        }
+
+        // 执行迷宫生成动画
+        function startGenerateAnimation() {
+            statusDisplay.textContent = "正在生成迷宫...";
+            isWatchingGenerate = true;
+            showAnswer = false;
+            solveBtn.disabled = true;
+            solveBtn.textContent = "解题/答案";
+            
+            const generator = mazeGenerator();
+            generateSteps = [];
+            
+            function processStep() {
+                const result = generator.next();
+                if (result.done) {
+                    isWatchingGenerate = false;
+                    solveBtn.disabled = false;
+                    statusDisplay.textContent = "迷宫生成完成";
+                    calculateAnswerPath();
+                    return;
+                }
+                
+                const step = result.value;
+                if (step.type === "carve") {
+                    maze[step.y][step.x] = 0;
+                    generateSteps.push({ x: step.x, y: step.y });
+                } else if (step.type === "setExit") {
+                    exit = { x: step.x, y: step.y };
+                }
+                
+                setTimeout(processStep, animDuration / 3);
+            }
+            
+            processStep();
+        }
+
+        // 执行寻路动画
+        function startSolveAnimation() {
+            statusDisplay.textContent = "正在寻找最短路径...";
+            isWatchingSolve = true;
+            showAnswer = true;
+            solveBtn.textContent = "隐藏答案";
+            
+            const solver = pathFinder();
+            solveSteps = [];
+            answerPath = [];
+            
+            function processStep() {
+                const result = solver.next();
+                if (result.done) {
+                    isWatchingSolve = false;
+                    statusDisplay.textContent = result.value.type === "found" ? 
+                        "找到最短路径!" : "未找到路径";
+                    return;
+                }
+                
+                const step = result.value;
+                if (step.type === "visit") {
+                    solveSteps.push({ x: step.x, y: step.y });
+                } else if (step.type === "found") {
+                    answerPath = step.path;
+                }
+                
+                setTimeout(processStep, animDuration / 2);
+            }
+            
+            processStep();
+        }
+
+        // 检查胜利
+        function checkWin() {
+            if (player.x === exit.x && player.y === exit.y) {
+                clearInterval(timerInterval);
+                const timeElapsed = Math.floor((Date.now() - startTime) / 1000);
+                alert(`通关！用时 ${timeElapsed} 秒，步数 ${steps}`);
+                resetGame();
+            }
+        }
+
+        // 重置游戏
+        function resetGame() {
+            if (isWatchingGenerate || isWatchingSolve) return;
+            
+            clearInterval(timerInterval);
+            generateMaze();
+            player = { x: 1, y: 1 };
+            steps = 0;
+            historyPath = [{ x: 1, y: 1 }];
+            stepsDisplay.textContent = `步数: ${steps}`;
+            showAnswer = false;
+            isAnimating = false;
+            lastFrameTime = 0;
+            generateSteps = [];
+            solveSteps = [];
+            solveBtn.textContent = "解题/答案";
+            statusDisplay.textContent = "准备就绪";
+            drawMaze(performance.now());
+            startTime = Date.now();
+            timerInterval = setInterval(() => {
+                const timeElapsed = Math.floor((Date.now() - startTime) / 1000);
+                timerDisplay.textContent = `时间: ${timeElapsed}秒`;
+            }, 1000);
+        }
+
+        // 初始化迷宫
+        function generateMaze() {
+            maze = Array(rows).fill().map(() => Array(cols).fill(1));
+            
+            function carve(x, y) {
+                maze[y][x] = 0;
+                const directions = [
+                    { dx: 1, dy: 0 }, { dx: -1, dy: 0 },
+                    { dx: 0, dy: 1 }, { dx: 0, dy: -1 }
+                ].sort(() => Math.random() - 0.5);
+
+                for (const dir of directions) {
+                    const nx = x + dir.dx * 2;
+                    const ny = y + dir.dy * 2;
+                    if (nx > 0 && nx < cols - 1 && ny > 0 && ny < rows - 1 && maze[ny][nx] === 1) {
+                        maze[y + dir.dy][x + dir.dx] = 0;
+                        carve(nx, ny);
+                    }
+                }
+            }
+
+            carve(1, 1);
+            maze[exit.y][exit.x] = 0;
+            forceOpenExit();
+        }
+
+        // 事件监听
+        document.addEventListener('keydown', (e) => {
+            switch (e.key) {
+                case 'ArrowUp': movePlayer(0, -1); break;
+                case 'ArrowDown': movePlayer(0, 1); break;
+                case 'ArrowLeft': movePlayer(-1, 0); break;
+                case 'ArrowRight': movePlayer(1, 0); break;
+            }
+        });
+
+        solveBtn.addEventListener('click', toggleSolve);
+        generateBtn.addEventListener('click', toggleGenerate);
+
+        // 初始化
+        resetGame();
+        requestAnimationFrame(drawMaze);
+    </script>
+</body>
+</html>
